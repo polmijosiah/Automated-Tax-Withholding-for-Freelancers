@@ -7,6 +7,10 @@
 (define-constant err-already-exists (err u105))
 (define-constant err-invoice-not-pending (err u106))
 
+(define-constant err-subscription-not-found (err u107))
+(define-constant err-subscription-not-active (err u108))
+(define-constant err-payment-not-due (err u109))
+
 (define-map freelancers
   principal
   {
@@ -184,4 +188,81 @@
 
 (define-read-only (get-contract-balance)
   (stx-get-balance (as-contract tx-sender))
+)
+
+
+(define-map subscriptions
+  uint
+  {
+    freelancer: principal,
+    client: principal,
+    amount: uint,
+    frequency: uint,
+    next-payment-block: uint,
+    active: bool,
+    payments-made: uint
+  }
+)
+
+(define-data-var subscription-counter uint u0)
+
+(define-public (create-subscription (freelancer principal) (amount uint) (frequency uint))
+  (let (
+    (subscription-id (+ (var-get subscription-counter) u1))
+    (freelancer-data (unwrap! (map-get? freelancers freelancer) err-not-found))
+  )
+    (asserts! (get active freelancer-data) err-unauthorized)
+    (var-set subscription-counter subscription-id)
+    (ok (map-set subscriptions subscription-id {
+      freelancer: freelancer,
+      client: tx-sender,
+      amount: amount,
+      frequency: frequency,
+      next-payment-block: (+ stacks-block-height frequency),
+      active: true,
+      payments-made: u0
+    }))
+  )
+)
+
+(define-public (execute-subscription-payment (subscription-id uint))
+  (let (
+    (subscription-data (unwrap! (map-get? subscriptions subscription-id) err-subscription-not-found))
+    (freelancer (get freelancer subscription-data))
+    (freelancer-data (unwrap! (map-get? freelancers freelancer) err-not-found))
+    (tax-amount (/ (* (get amount subscription-data) (get tax-rate freelancer-data)) u10000))
+    (savings-amount (/ (* (get amount subscription-data) (get savings-rate freelancer-data)) u10000))
+    (platform-fee (/ (* (get amount subscription-data) (var-get platform-fee-rate)) u10000))
+    (payout-amount (- (get amount subscription-data) (+ tax-amount savings-amount platform-fee)))
+  )
+    (asserts! (get active subscription-data) err-subscription-not-active)
+    (asserts! (>= stacks-block-height (get next-payment-block subscription-data)) err-payment-not-due)
+    (try! (stx-transfer? (get amount subscription-data) (get client subscription-data) (as-contract tx-sender)))
+    (map-set freelancers freelancer (merge freelancer-data {
+      tax-balance: (+ (get tax-balance freelancer-data) tax-amount),
+      savings-balance: (+ (get savings-balance freelancer-data) savings-amount),
+      payout-balance: (+ (get payout-balance freelancer-data) payout-amount)
+    }))
+    (ok (map-set subscriptions subscription-id (merge subscription-data {
+      next-payment-block: (+ (get next-payment-block subscription-data) (get frequency subscription-data)),
+      payments-made: (+ (get payments-made subscription-data) u1)
+    })))
+  )
+)
+
+(define-public (cancel-subscription (subscription-id uint))
+  (let ((subscription-data (unwrap! (map-get? subscriptions subscription-id) err-subscription-not-found)))
+    (asserts! (is-eq tx-sender (get client subscription-data)) err-unauthorized)
+    (ok (map-set subscriptions subscription-id (merge subscription-data {
+      active: false
+    })))
+  )
+)
+
+(define-read-only (get-subscription (subscription-id uint))
+  (map-get? subscriptions subscription-id)
+)
+
+(define-read-only (get-subscription-counter)
+  (var-get subscription-counter)
 )
