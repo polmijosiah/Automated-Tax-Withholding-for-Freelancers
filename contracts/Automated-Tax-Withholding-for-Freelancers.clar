@@ -11,6 +11,10 @@
 (define-constant err-subscription-not-active (err u108))
 (define-constant err-payment-not-due (err u109))
 
+(define-constant err-authority-not-found (err u110))
+(define-constant err-insufficient-approvals (err u111))
+(define-constant err-request-not-found (err u112))
+
 (define-map freelancers
   principal
   {
@@ -265,4 +269,104 @@
 
 (define-read-only (get-subscription-counter)
   (var-get subscription-counter)
+)
+
+
+(define-map tax-authorities
+  { freelancer: principal, authority: principal }
+  { approved: bool, added-at: uint }
+)
+
+(define-map tax-release-requests
+  uint
+  {
+    freelancer: principal,
+    amount: uint,
+    approvals: uint,
+    required-approvals: uint,
+    executed: bool,
+    created-at: uint
+  }
+)
+
+(define-data-var release-request-counter uint u0)
+
+(define-public (add-tax-authority (authority principal))
+  (let ((freelancer-data (unwrap! (map-get? freelancers tx-sender) err-not-found)))
+    (ok (map-set tax-authorities { freelancer: tx-sender, authority: authority } {
+      approved: true,
+      added-at: stacks-block-height
+    }))
+  )
+)
+
+(define-public (remove-tax-authority (authority principal))
+  (let ((freelancer-data (unwrap! (map-get? freelancers tx-sender) err-not-found)))
+    (ok (map-delete tax-authorities { freelancer: tx-sender, authority: authority }))
+  )
+)
+
+(define-public (request-tax-release (amount uint) (required-approvals uint))
+  (let (
+    (freelancer-data (unwrap! (map-get? freelancers tx-sender) err-not-found))
+    (request-id (+ (var-get release-request-counter) u1))
+  )
+    (asserts! (>= (get tax-balance freelancer-data) amount) err-insufficient-funds)
+    (var-set release-request-counter request-id)
+    (ok (map-set tax-release-requests request-id {
+      freelancer: tx-sender,
+      amount: amount,
+      approvals: u0,
+      required-approvals: required-approvals,
+      executed: false,
+      created-at: stacks-block-height
+    }))
+  )
+)
+
+(define-public (approve-tax-release (request-id uint))
+  (let (
+    (request-data (unwrap! (map-get? tax-release-requests request-id) err-request-not-found))
+    (authority-data (unwrap! (map-get? tax-authorities { 
+      freelancer: (get freelancer request-data), 
+      authority: tx-sender 
+    }) err-authority-not-found))
+  )
+    (asserts! (get approved authority-data) err-unauthorized)
+    (asserts! (not (get executed request-data)) err-unauthorized)
+    (ok (map-set tax-release-requests request-id (merge request-data {
+      approvals: (+ (get approvals request-data) u1)
+    })))
+  )
+)
+
+(define-public (execute-tax-release (request-id uint))
+  (let (
+    (request-data (unwrap! (map-get? tax-release-requests request-id) err-request-not-found))
+    (freelancer-data (unwrap! (map-get? freelancers (get freelancer request-data)) err-not-found))
+  )
+    (asserts! (is-eq tx-sender (get freelancer request-data)) err-unauthorized)
+    (asserts! (not (get executed request-data)) err-unauthorized)
+    (asserts! (>= (get approvals request-data) (get required-approvals request-data)) err-insufficient-approvals)
+    (asserts! (>= (get tax-balance freelancer-data) (get amount request-data)) err-insufficient-funds)
+    (try! (as-contract (stx-transfer? (get amount request-data) tx-sender (get freelancer request-data))))
+    (map-set freelancers (get freelancer request-data) (merge freelancer-data {
+      tax-balance: (- (get tax-balance freelancer-data) (get amount request-data))
+    }))
+    (ok (map-set tax-release-requests request-id (merge request-data {
+      executed: true
+    })))
+  )
+)
+
+(define-read-only (get-tax-authority (freelancer principal) (authority principal))
+  (map-get? tax-authorities { freelancer: freelancer, authority: authority })
+)
+
+(define-read-only (get-tax-release-request (request-id uint))
+  (map-get? tax-release-requests request-id)
+)
+
+(define-read-only (get-release-request-counter)
+  (var-get release-request-counter)
 )
